@@ -97,7 +97,7 @@ def main():
     print(f"exe: {script_path}")
     print(f"cwd: {os.getcwd()}\n")
 
-    default_config_path = script_path.parent / "config.ini"
+    default_config_path = script_path.parent / "batch_ssh.ini"
     parser = argparse.ArgumentParser(description="ssh probe tool to execute commands on multiple remote hosts")
     parser.add_argument("command", nargs="+", help="command to be executed on remote hosts")
     parser.add_argument(

@@ -29,7 +29,7 @@ git_ls() { git ls-files --cached --others --exclude-standard -z "$1"; }
 
 rc=0
 
-# check python format & lint
+# format python & check lint
 if exist ruff; then
     require ruff 0.17.2 || rc=1
     git_ls '*.py' | xargs -0 -r ruff format -q || rc=1
@@ -38,7 +38,7 @@ else
     rc=1
 fi
 
-# check shell format & lint
+# format shell & check lint
 if exist shfmt; then
     require shfmt v3.14.1 || rc=1
     git_ls '*.sh' | xargs -0 -r shfmt -w || rc=1
