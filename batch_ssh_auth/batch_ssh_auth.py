@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import argparse
+import base64
 import getpass
 import os
 import pty
@@ -14,7 +15,8 @@ import time
 from pathlib import Path
 
 SH_TIMEOUT = 30  # 执行 shell 脚本无响应超时，手输密码后重置
-SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=5")
+SSH_CONNECT_TIMEOUT = 5
+SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
 EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
@@ -26,8 +28,27 @@ script_path = Path(sys.argv[0]).resolve()
 auto_candidates = []  # 自动密码候选池，先入池先尝试
 
 
-def remote_sh_args(host, sh, args):
-    return [host, "sh", "-c", shlex.quote(sh), "sh", *map(shlex.quote, args)]
+def _build_args_posix(args):
+    return "set -- " + " ".join(map(shlex.quote, args))
+
+
+# TODO(resserops): 未来支持 csh, tcsh, fish（按方言注册 args 行构造器）
+INTERPS = {
+    "sh": _build_args_posix,
+    "bash": _build_args_posix,
+    "dash": _build_args_posix,
+    "zsh": _build_args_posix,
+    "ksh": _build_args_posix,
+}
+
+
+def build_remote_cmd(host, sh, args=(), interp="sh"):
+    # 拼接脚本及入参并编码为 base64 二进制串，通过管道传递给远端 interp 执行，规避远端默认 shell 语法解析失败
+    if interp not in INTERPS:
+        raise ValueError(f"unsupported interp '{interp}', expected one of: {', '.join(INTERPS)}")
+    payload = f"{INTERPS[interp](args)}\n{sh}" if args else sh
+    payload_b64 = base64.b64encode(payload.encode()).decode()
+    return [host, f"echo {payload_b64} | base64 -d | {interp}"]
 
 
 # python >= 3.9 使用标准库实现，否则使用等价自定义实现
@@ -57,7 +78,7 @@ def run_sh_pty(host, sh, args=()):
         f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
         "-o",
         "PubkeyAuthentication=no",
-        *remote_sh_args(host, sh, args),
+        *build_remote_cmd(host, sh, args),
     ]
 
     pid, master_fd = pty.fork()
@@ -147,7 +168,7 @@ def run_sh(host, sh, args=()):
     if host is None:  # 本地路径
         cmd = ["sh", "-c", sh, "sh", *args]
     else:  # 远程路径
-        cmd = ["ssh", *SSH_OPTIONS, "-o", "BatchMode=yes", *remote_sh_args(host, sh, args)]
+        cmd = ["ssh", *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, sh, args)]
     try:
         res = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SH_TIMEOUT
