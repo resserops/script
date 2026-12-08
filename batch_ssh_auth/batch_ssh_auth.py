@@ -17,11 +17,19 @@ from pathlib import Path
 SH_TIMEOUT = 30  # 执行 shell 脚本无响应超时，手输密码后重置
 SSH_CONNECT_TIMEOUT = 5
 SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
+SSH_UNREACHABLE_MARKERS = (
+    "Could not resolve hostname",  # 连接层：DNS / hosts 解析失败
+    "ssh: connect to host",  # 连接层：TCP 连接失败
+    "banner exchange",  # 协议层：TCP 连通但对端不是 sshd
+    "kex_exchange_identification",  # 协议层：握手阶段对端断开
+    "Unable to negotiate",  # 协议层：sshd 版本不兼容
+)
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
 EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
 
-MAX_AUTO_ATTEMPTS = 2  # AUTO + MANUAL ATTEMPTS < default sshd MaxAuthTries = 6
+# AUTO + MANUAL ATTEMPTS < default sshd MaxAuthTries = 6
+MAX_AUTO_ATTEMPTS = 2
 MAX_MANUAL_ATTEMPTS = 3
 
 script_path = Path(sys.argv[0]).resolve()
@@ -32,7 +40,6 @@ def _build_args_posix(args):
     return "set -- " + " ".join(map(shlex.quote, args))
 
 
-# TODO(resserops): 未来支持 csh, tcsh, fish（按方言注册 args 行构造器）
 INTERPS = {
     "sh": _build_args_posix,
     "bash": _build_args_posix,
@@ -90,7 +97,8 @@ def run_sh_pty(host, sh, args=()):
     manual_attempts = 0  # 手输密码尝试次数
     candidate = None  # 手输成功密码
     exit_code = None  # 伪终端进程退出码
-    buf = b""  # 伪终端 output buffer
+    output = b""  # 全量输出
+    buf = b""  # 滑动窗口，检测密码输入提示
 
     def try_reap():
         done, status = os.waitpid(pid, os.WNOHANG)
@@ -127,7 +135,8 @@ def run_sh_pty(host, sh, args=()):
             try_reap()
             continue
 
-        buf = (buf + chunk)[-4096:]  # 4K 滑动窗口，最长公钥不会超过单个窗口
+        output += chunk
+        buf = (buf + chunk)[-64:]
         if b"assword" not in buf:  # 兼容 P[p]assword
             continue
         if not buf.rstrip().endswith(b":"):
@@ -143,7 +152,7 @@ def run_sh_pty(host, sh, args=()):
                 if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
                     kill_reap(EXIT_CODE_AUTH_FAIL)
                     break
-                password = ""  # Ctrl + D，空输入，消耗一次手输机会
+                password = ""  # Ctrl + D
 
             deadline = time.time() + SH_TIMEOUT  # 交互输入重置超时
             if password:
@@ -161,7 +170,7 @@ def run_sh_pty(host, sh, args=()):
         auto_candidates.append(candidate)
 
     os.close(master_fd)
-    return exit_code, buf.decode("utf-8", errors="replace")
+    return exit_code, output.decode("utf-8", errors="replace")
 
 
 def run_sh(host, sh, args=()):
@@ -171,15 +180,27 @@ def run_sh(host, sh, args=()):
         cmd = ["ssh", *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, sh, args)]
     try:
         res = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SH_TIMEOUT
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SH_TIMEOUT,
         )
-    except subprocess.TimeoutExpired:
-        return EXIT_CODE_TIMEOUT, ""
+    except subprocess.TimeoutExpired as e:
+        return EXIT_CODE_TIMEOUT, (e.stdout or b"").decode("utf-8", errors="replace")
 
-    # 本地路径、远程成功或超时直接返回，否则使用伪终端尝试密码登录
-    if host is None or res.returncode == 0 or "Permission denied" not in res.stderr:
+    if host is None:  # 本地路径
         return res.returncode, res.stdout
 
+    if res.returncode != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
+        return res.returncode, res.stdout
+
+    if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
+        return res.returncode, res.stdout
+
+    # 机器可达但 SSH 认证失败，走伪终端路径重新认证
     return run_sh_pty(host, sh, args)
 
 
@@ -219,7 +240,7 @@ exit 1
 """
 
 
-def clean_pub(s):
+def extract_pub(s):
     prefix = ("ssh-", "ecdsa-", "sk-")
     for line in reversed(s.splitlines()):
         line = line.strip()
@@ -234,7 +255,7 @@ def ssh_keygen(host=None):
         print(f"error: ssh-keygen failed on {fmt_host(host)}, return code: {return_code}", file=sys.stderr)
         return None
 
-    pub = clean_pub(stdout)
+    pub = extract_pub(stdout)
     if not pub:
         print(f"error: ssh-keygen failed on {fmt_host(host)}, no valid public key returned", file=sys.stderr)
         return None
