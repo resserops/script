@@ -18,11 +18,11 @@ SH_TIMEOUT = 30  # 执行 shell 脚本无响应超时，手输密码后重置
 SSH_CONNECT_TIMEOUT = 5
 SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
 SSH_UNREACHABLE_MARKERS = (
-    "Could not resolve hostname",  # 连接层：DNS / hosts 解析失败
-    "ssh: connect to host",  # 连接层：TCP 连接失败
-    "banner exchange",  # 协议层：TCP 连通但对端不是 sshd
-    "kex_exchange_identification",  # 协议层：握手阶段对端断开
-    "Unable to negotiate",  # 协议层：sshd 版本不兼容
+    "Could not resolve hostname",  # DNS / hosts 解析失败
+    "ssh: connect to host",  # TCP 连接失败
+    "banner exchange",  # 对端非 sshd、响应慢或 banner 格式非法
+    "kex_exchange_identification",  # 读取 identification 失败（对端断开、超时等）
+    "Unable to negotiate",  # sshd 算法或版本不兼容
 )
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
@@ -33,7 +33,8 @@ MAX_AUTO_ATTEMPTS = 2
 MAX_MANUAL_ATTEMPTS = 3
 
 script_path = Path(sys.argv[0]).resolve()
-auto_candidates = []  # 自动密码候选池，先入池先尝试
+auto_candidates = []  # 自动密码候选池
+unreachable_hosts = set()  # 不可达主机，短路后续 ssh 动作
 
 
 def _build_args_posix(args):
@@ -174,6 +175,9 @@ def run_sh_pty(host, sh, args=()):
 
 
 def run_sh(host, sh, args=()):
+    if host in unreachable_hosts:
+        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_host(host)}: unreachable"
+
     if host is None:  # 本地路径
         cmd = ["sh", "-c", sh, "sh", *args]
     else:  # 远程路径
@@ -198,9 +202,10 @@ def run_sh(host, sh, args=()):
         return res.returncode, res.stdout
 
     if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
+        unreachable_hosts.add(host)
         return res.returncode, res.stdout
 
-    # 机器可达但 SSH 认证失败，走伪终端路径重新认证
+    # 机器可达但 SSH 认证失败，伪终端尝试密码认证
     return run_sh_pty(host, sh, args)
 
 
@@ -249,13 +254,18 @@ def extract_pub(s):
     return None
 
 
+def remove_blank_lines(s):
+    return "\n".join(line for line in s.splitlines() if line.strip())
+
+
 def ssh_keygen(host=None):
-    return_code, stdout = run_sh(host, SSH_KEYGEN_SH)
+    return_code, output = run_sh(host, SSH_KEYGEN_SH)
     if return_code != 0:
         print(f"error: ssh-keygen failed on {fmt_host(host)}, return code: {return_code}", file=sys.stderr)
+        print(f"output:\n{remove_blank_lines(output)}", file=sys.stderr)
         return None
 
-    pub = extract_pub(stdout)
+    pub = extract_pub(output)
     if not pub:
         print(f"error: ssh-keygen failed on {fmt_host(host)}, no valid public key returned", file=sys.stderr)
         return None
@@ -294,12 +304,13 @@ def auth(pubs, host=None, skip_self=False):
     if not valid_pubs:
         return not failed
 
-    return_code, _ = run_sh(host, AUTH_SH, list(valid_pubs.values()))
+    return_code, output = run_sh(host, AUTH_SH, list(valid_pubs.values()))
     if return_code != 0:
         print(
             f"error: auth failed from {fmt_hosts(valid_pubs)} to {fmt_host(host)}, return code: {return_code}",
             file=sys.stderr,
         )
+        print(f"output:\n{remove_blank_lines(output)}", file=sys.stderr)
         return False
 
     return not failed
@@ -385,8 +396,6 @@ def main():
         if forward:
             if not auth({None: local_pub}, host):
                 failed = True
-                print(f"error: host {host} unreachable or password failed", file=sys.stderr)
-                continue
 
         # 生成远端密钥
         remote_pub = None
