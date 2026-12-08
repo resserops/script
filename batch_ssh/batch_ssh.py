@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+# TODO(resserops): 参考 batch_ssh_auth 逻辑，在 SSH 未配置免密时，使用 PTY 弹出密码提示并置入密码池
 # 基础信息
 script_path = Path(sys.argv[0]).resolve()
 

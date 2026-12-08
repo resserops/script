@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+# TODO(resserops): 写明popup原理、协议及，并在脚本命名中体现
 # 基础信息
 script_path = Path(sys.argv[0]).resolve()
 
@@ -32,7 +33,7 @@ def get_term_path(term):
     return None
 
 
-def launch_independent_term(term, num, display=None):
+def launch_term(term, num, display=None):
     env = os.environ.copy()
     env["DISPLAY"] = display
 
@@ -94,7 +95,7 @@ def main():
         sys.exit(1)
 
     # 弹窗
-    launched_num = launch_independent_term(term, args.num, args.display)
+    launched_num = launch_term(term, args.num, args.display)
     print(f"successfully launched {launched_num}/{args.num} terminal(s) on DISPLAY {args.display}")
 
 
