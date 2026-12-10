@@ -2,13 +2,30 @@
 # -*- coding: utf-8 -*-
 import argparse
 import os
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
-from run_script import run_script
+import ssh_run_script
 
 script_path = Path(sys.argv[0]).resolve()
+
+
+def run_script(host, script, args=()):
+    if host is not None:
+        return ssh_run_script.ssh_run_script(host, script, args)
+
+    res = subprocess.run(
+        ["sh", "-c", script, "sh", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=ssh_run_script.RUN_SCRIPT_TIMEOUT,
+    )
+    return res.returncode, res.stdout
 
 
 def fmt_host(host):
@@ -64,7 +81,9 @@ def ssh_keygen(host=None):
     return_code, output = run_script(host, SSH_KEYGEN_SH)
     if return_code != 0:
         print(f"error: ssh-keygen failed on {fmt_host(host)}, return code: {return_code}", file=sys.stderr)
-        print(f"output:\n{remove_blank_lines(output)}", file=sys.stderr)
+        output = remove_blank_lines(output)
+        if output:
+            print(f"output:\n{output}", file=sys.stderr)
         return None
 
     pub = extract_pub(output)
@@ -112,7 +131,9 @@ def auth(pubs, host=None, skip_self=False):
             f"error: auth failed from {fmt_hosts(valid_pubs)} to {fmt_host(host)}, return code: {return_code}",
             file=sys.stderr,
         )
-        print(f"output:\n{remove_blank_lines(output)}", file=sys.stderr)
+        output = remove_blank_lines(output)
+        if output:
+            print(f"output:\n{output}", file=sys.stderr)
         return False
 
     return not failed
