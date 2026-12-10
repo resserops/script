@@ -165,7 +165,7 @@ def run_sh_pty(host, sh, args=()):
         os.write(master_fd, password.encode() + b"\n")
         buf = b""  # 已响应输入密码提示，清空 buf 残留
 
-    if exit_code == 0 and candidate is not None and candidate not in auto_candidates:
+    if exit_code != EXIT_CODE_AUTH_FAIL and candidate is not None and candidate not in auto_candidates:
         if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
             auto_candidates.pop(0)
         auto_candidates.append(candidate)
