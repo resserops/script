@@ -1,212 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import argparse
-import base64
-import getpass
 import os
-import pty
-import select
-import shlex
-import signal
-import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
-SH_TIMEOUT = 30  # 执行 shell 脚本无响应超时，手输密码后重置
-SSH_CONNECT_TIMEOUT = 5
-SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
-SSH_UNREACHABLE_MARKERS = (
-    "Could not resolve hostname",  # DNS / hosts 解析失败
-    "ssh: connect to host",  # TCP 连接失败
-    "banner exchange",  # 对端非 sshd、响应慢或 banner 格式非法
-    "kex_exchange_identification",  # 读取 identification 失败（对端断开、超时等）
-    "Unable to negotiate",  # sshd 算法或版本不兼容
-)
-
-EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
-EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
-
-# AUTO + MANUAL ATTEMPTS < default sshd MaxAuthTries = 6
-MAX_AUTO_ATTEMPTS = 2
-MAX_MANUAL_ATTEMPTS = 3
+from run_script import run_script
 
 script_path = Path(sys.argv[0]).resolve()
-auto_candidates = []  # 自动密码候选池
-unreachable_hosts = set()  # 不可达主机，短路后续 ssh 动作
-
-
-def _build_args_posix(args):
-    return "set -- " + " ".join(map(shlex.quote, args))
-
-
-INTERPS = {
-    "sh": _build_args_posix,
-    "bash": _build_args_posix,
-    "dash": _build_args_posix,
-    "zsh": _build_args_posix,
-    "ksh": _build_args_posix,
-}
-
-
-def build_remote_cmd(host, sh, args=(), interp="sh"):
-    # 拼接脚本及入参并编码为 base64 二进制串，通过管道传递给远端 interp 执行，规避远端默认 shell 语法解析失败
-    if interp not in INTERPS:
-        raise ValueError(f"unsupported interp '{interp}', expected one of: {', '.join(INTERPS)}")
-    payload = f"{INTERPS[interp](args)}\n{sh}" if args else sh
-    payload_b64 = base64.b64encode(payload.encode()).decode()
-    return [host, f"echo {payload_b64} | base64 -d | {interp}"]
-
-
-# python >= 3.9 使用标准库实现，否则使用等价自定义实现
-try:
-    from os import waitstatus_to_exitcode
-except ImportError:
-
-    def waitstatus_to_exitcode(status):
-        if os.WIFEXITED(status):
-            return os.WEXITSTATUS(status)
-        if os.WIFSIGNALED(status):
-            return -os.WTERMSIG(status)
-        if os.WIFSTOPPED(status):
-            signum = os.WSTOPSIG(status)
-            raise ValueError(f"process stopped by delivery of signal {signum}")
-        raise ValueError(f"invalid wait status: {status}")
-
-
-def run_sh_pty(host, sh, args=()):
-    if host is None:
-        raise ValueError("pty channel requires a remote host")
-
-    cmd = [
-        "ssh",
-        *SSH_OPTIONS,
-        "-o",
-        f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
-        "-o",
-        "PubkeyAuthentication=no",
-        *build_remote_cmd(host, sh, args),
-    ]
-
-    pid, master_fd = pty.fork()
-    if pid == 0:  # 子进程：伪终端中执行命令，找不到 cmd[0] 直接 raise
-        os.execvp(cmd[0], cmd)
-
-    # 主进程：操作伪终端
-    candidates = list(auto_candidates)  # 自动密码候选池
-    manual_attempts = 0  # 手输密码尝试次数
-    candidate = None  # 手输成功密码
-    exit_code = None  # 伪终端进程退出码
-    output = b""  # 全量输出
-    buf = b""  # 滑动窗口，检测密码输入提示
-
-    def try_reap():
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            nonlocal exit_code
-            exit_code = waitstatus_to_exitcode(status)
-
-    def kill_reap(code):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:  # 子进程已自行退出
-            pass
-        os.waitpid(pid, 0)
-        nonlocal exit_code
-        exit_code = code
-
-    deadline = time.time() + SH_TIMEOUT
-    while exit_code is None:
-        if time.time() >= deadline:  # 超时
-            kill_reap(EXIT_CODE_TIMEOUT)
-            break
-
-        r, _, _ = select.select([master_fd], [], [], 1)
-        if not r:  # 无新输出
-            try_reap()
-            continue
-
-        try:
-            chunk = os.read(master_fd, 4096)
-        except OSError:  # 子进程已退出
-            chunk = b""
-
-        if not chunk:  # EOF
-            try_reap()
-            continue
-
-        output += chunk
-        buf = (buf + chunk)[-64:]
-        if b"assword" not in buf:  # 兼容 P[p]assword
-            continue
-        if not buf.rstrip().endswith(b":"):
-            continue
-
-        if candidates:
-            password = candidates.pop(0)
-        elif manual_attempts < MAX_MANUAL_ATTEMPTS:
-            manual_attempts += 1
-            try:
-                password = getpass.getpass(f"{host if '@' in host else getpass.getuser() + '@' + host}'s password:")
-            except EOFError:
-                if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
-                    kill_reap(EXIT_CODE_AUTH_FAIL)
-                    break
-                password = ""  # Ctrl + D
-
-            deadline = time.time() + SH_TIMEOUT  # 交互输入重置超时
-            if password:
-                candidate = password
-        else:  # 手输机会耗尽
-            kill_reap(EXIT_CODE_AUTH_FAIL)
-            break
-
-        os.write(master_fd, password.encode() + b"\n")
-        buf = b""  # 已响应输入密码提示，清空 buf 残留
-
-    if exit_code != EXIT_CODE_AUTH_FAIL and candidate is not None and candidate not in auto_candidates:
-        if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
-            auto_candidates.pop(0)
-        auto_candidates.append(candidate)
-
-    os.close(master_fd)
-    return exit_code, output.decode("utf-8", errors="replace")
-
-
-def run_sh(host, sh, args=()):
-    if host in unreachable_hosts:
-        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_host(host)}: unreachable"
-
-    if host is None:  # 本地路径
-        cmd = ["sh", "-c", sh, "sh", *args]
-    else:  # 远程路径
-        cmd = ["ssh", *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, sh, args)]
-    try:
-        res = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=SH_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired as e:
-        return EXIT_CODE_TIMEOUT, (e.stdout or b"").decode("utf-8", errors="replace")
-
-    if host is None:  # 本地路径
-        return res.returncode, res.stdout
-
-    if res.returncode != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
-        return res.returncode, res.stdout
-
-    if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
-        unreachable_hosts.add(host)
-        return res.returncode, res.stdout
-
-    # 机器可达但 SSH 认证失败，伪终端尝试密码认证
-    return run_sh_pty(host, sh, args)
 
 
 def fmt_host(host):
@@ -259,7 +61,7 @@ def remove_blank_lines(s):
 
 
 def ssh_keygen(host=None):
-    return_code, output = run_sh(host, SSH_KEYGEN_SH)
+    return_code, output = run_script(host, SSH_KEYGEN_SH)
     if return_code != 0:
         print(f"error: ssh-keygen failed on {fmt_host(host)}, return code: {return_code}", file=sys.stderr)
         print(f"output:\n{remove_blank_lines(output)}", file=sys.stderr)
@@ -304,7 +106,7 @@ def auth(pubs, host=None, skip_self=False):
     if not valid_pubs:
         return not failed
 
-    return_code, output = run_sh(host, AUTH_SH, list(valid_pubs.values()))
+    return_code, output = run_script(host, AUTH_SH, list(valid_pubs.values()))
     if return_code != 0:
         print(
             f"error: auth failed from {fmt_hosts(valid_pubs)} to {fmt_host(host)}, return code: {return_code}",
