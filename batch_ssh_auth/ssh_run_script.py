@@ -10,8 +10,11 @@ import subprocess
 import sys
 import time
 
-SH_TIMEOUT = 30  # 执行脚本无响应超时，手输密码后重置
 SSH_CONNECT_TIMEOUT = 5
+SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
+
+DEFAULT_INTERP = "sh"
+DEFAULT_SSH_PORT = 22
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
 EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
@@ -46,7 +49,7 @@ INTERPS = {
 }
 
 
-def build_remote_cmd(host, script, args=(), interp="sh"):
+def build_remote_cmd(host, script, args=(), interp=DEFAULT_INTERP):
     # 拼接脚本及入参并编码为 base64 二进制串，通过管道传递给远端 interp 执行，规避远端默认 shell 语法解析失败
     if interp not in INTERPS:
         raise ValueError(f"unsupported interp '{interp}', expected one of: {', '.join(INTERPS)}")
@@ -71,18 +74,17 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-def run_script_pty(host, script, args=()):
-    if host is None:
-        raise ValueError("pty channel requires a remote host")
-
+def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAULT_SSH_PORT):
     cmd = [
         "ssh",
+        "-p",
+        str(port),
         *SSH_OPTIONS,
         "-o",
         f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
         "-o",
         "PubkeyAuthentication=no",
-        *build_remote_cmd(host, script, args),
+        *build_remote_cmd(host, script, args, interp),
     ]
 
     pid, master_fd = pty.fork()
@@ -112,7 +114,7 @@ def run_script_pty(host, script, args=()):
         nonlocal exit_code
         exit_code = code
 
-    deadline = time.time() + SH_TIMEOUT
+    deadline = time.time() + SCRIPT_TIMEOUT
     while exit_code is None:
         if time.time() >= deadline:  # 超时
             kill_reap(EXIT_CODE_TIMEOUT)
@@ -151,7 +153,7 @@ def run_script_pty(host, script, args=()):
                     break
                 password = ""  # Ctrl + D
 
-            deadline = time.time() + SH_TIMEOUT  # 交互输入重置超时
+            deadline = time.time() + SCRIPT_TIMEOUT  # 交互输入重置超时
             if password:
                 candidate = password
         else:  # 手输机会耗尽
@@ -170,14 +172,11 @@ def run_script_pty(host, script, args=()):
     return exit_code, output.decode("utf-8", errors="replace")
 
 
-def run_script(host, script, args=()):
+def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAULT_SSH_PORT):
     if host in unreachable_hosts:
         return EXIT_CODE_AUTH_FAIL, f"skip {host}: unreachable"
 
-    if host is None:  # 本地路径
-        cmd = ["sh", "-c", script, "sh", *args]
-    else:  # 远程路径
-        cmd = ["ssh", *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args)]
+    cmd = ["ssh", "-p", str(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args, interp)]
     try:
         res = subprocess.run(
             cmd,
@@ -186,13 +185,10 @@ def run_script(host, script, args=()):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=SH_TIMEOUT,
+            timeout=SCRIPT_TIMEOUT,
         )
     except subprocess.TimeoutExpired as e:
         return EXIT_CODE_TIMEOUT, (e.stdout or b"").decode("utf-8", errors="replace")
-
-    if host is None:  # 本地路径
-        return res.returncode, res.stdout
 
     if res.returncode != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
         return res.returncode, res.stdout
@@ -202,4 +198,4 @@ def run_script(host, script, args=()):
         return res.returncode, res.stdout
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
-    return run_script_pty(host, script, args)
+    return ssh_run_script_pty(host, script, args, interp, port)
