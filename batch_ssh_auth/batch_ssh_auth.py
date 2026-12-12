@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 import argparse
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -9,12 +10,28 @@ from pathlib import Path
 
 import ssh_run_script
 
-script_path = Path(sys.argv[0]).resolve()
+SCRIPT_PATH = Path(sys.argv[0]).resolve()
+BRACKETED_HOST_RE = re.compile(r"^((?P<user>[^@\[]+)@)?\[(?P<host>[^]]+)](:(?P<port>[0-9]+))?$")
+
+
+def extract_port(raw):
+    res = BRACKETED_HOST_RE.match(raw)
+    if res:  # 匹配带方括号的 host
+        user = res.group("user") or ""
+        if user:
+            user += "@"
+        return user + res.group("host"), res.group("port")
+
+    host, sep, port = raw.rpartition(":")
+    if sep and ":" not in host:  # 仅 1 个冒号，拆分端口
+        return host, port
+    return raw, None
 
 
 def run_script(host, script, args=()):
     if host is not None:
-        return ssh_run_script.ssh_run_script(host, script, args)
+        host, port = extract_port(host)
+        return ssh_run_script.ssh_run_script(host, script, args, port=port)
 
     res = subprocess.run(
         ["sh", "-c", script, "sh", *args],
@@ -23,7 +40,7 @@ def run_script(host, script, args=()):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=ssh_run_script.RUN_SCRIPT_TIMEOUT,
+        timeout=ssh_run_script.SCRIPT_TIMEOUT,
     )
     return res.returncode, res.stdout
 
@@ -154,7 +171,11 @@ def parse_args():
         description="batch configure passwordless SSH authentication across hosts",
         formatter_class=LineBreakHelpFormatter,
     )
-    parser.add_argument("hosts", nargs="*", metavar="host", help="target hostname or IP list")
+    parser.add_argument(
+        "hosts",
+        nargs="*",
+        help="target [user@]host[:port] list, enclose IPv6 addresses in square brackets",
+    )
     parser.add_argument(
         "-t",
         "--topology",
@@ -183,8 +204,8 @@ def parse_args():
 
 
 def main():
-    print(f"cmd: {script_path.name} {' '.join(sys.argv[1:])}")
-    print(f"exe: {script_path}")
+    print(f"cmd: {SCRIPT_PATH.name} {' '.join(sys.argv[1:])}")
+    print(f"exe: {SCRIPT_PATH}")
     print(f"cwd: {os.getcwd()}\n")
 
     args = parse_args()

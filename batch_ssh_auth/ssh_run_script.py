@@ -10,16 +10,14 @@ import subprocess
 import sys
 import time
 
-SSH_CONNECT_TIMEOUT = 5
-SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
-
 DEFAULT_INTERP = "sh"
-DEFAULT_SSH_PORT = 22
-
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
 EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
 
-SSH_OPTIONS = ("-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
+SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
+SSH_CONNECT_TIMEOUT = 5
+
+SSH_OPTIONS = ("-o", "StrictHostKeyChecking=no", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
 SSH_UNREACHABLE_MARKERS = (
     "Could not resolve hostname",  # DNS / hosts 解析失败
     "ssh: connect to host",  # TCP 连接失败
@@ -58,6 +56,12 @@ def build_remote_cmd(host, script, args=(), interp=DEFAULT_INTERP):
     return [host, f"echo {payload_b64} | base64 -d | {interp}"]
 
 
+def build_port(port):
+    if port is None:
+        return ()
+    return "-p", str(port)
+
+
 # python >= 3.9 使用标准库实现，否则使用等价自定义实现
 try:
     from os import waitstatus_to_exitcode
@@ -74,11 +78,10 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAULT_SSH_PORT):
+def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=None):
     cmd = [
         "ssh",
-        "-p",
-        str(port),
+        *build_port(port),
         *SSH_OPTIONS,
         "-o",
         f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
@@ -146,7 +149,8 @@ def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAUL
         elif manual_attempts < MAX_MANUAL_ATTEMPTS:
             manual_attempts += 1
             try:
-                password = getpass.getpass(f"{host if '@' in host else getpass.getuser() + '@' + host}'s password:")
+                login = host if "@" in host else f"{getpass.getuser()}@{host}"
+                password = getpass.getpass(f"{login}'s password:")
             except EOFError:
                 if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
                     kill_reap(EXIT_CODE_AUTH_FAIL)
@@ -172,11 +176,11 @@ def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAUL
     return exit_code, output.decode("utf-8", errors="replace")
 
 
-def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAULT_SSH_PORT):
-    if host in unreachable_hosts:
+def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=None):
+    if (host, port) in unreachable_hosts:
         return EXIT_CODE_AUTH_FAIL, f"skip {host}: unreachable"
 
-    cmd = ["ssh", "-p", str(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args, interp)]
+    cmd = ["ssh", *build_port(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args, interp)]
     try:
         res = subprocess.run(
             cmd,
@@ -194,7 +198,7 @@ def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=DEFAULT_SS
         return res.returncode, res.stdout
 
     if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
-        unreachable_hosts.add(host)
+        unreachable_hosts.add((host, port))
         return res.returncode, res.stdout
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
