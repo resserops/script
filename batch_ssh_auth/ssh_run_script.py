@@ -31,7 +31,7 @@ MAX_AUTO_ATTEMPTS = 2
 MAX_MANUAL_ATTEMPTS = 3
 
 auto_candidates = []  # 自动密码候选池
-unreachable_hosts = set()  # 不可达主机，短路后续 ssh 动作
+unreachable_dests = set()  # 不可达目标，短路后续 ssh 动作
 
 
 def _build_args_posix(args):
@@ -47,13 +47,13 @@ INTERPS = {
 }
 
 
-def build_remote_cmd(host, script, args=(), interp=DEFAULT_INTERP):
+def build_remote_cmd(dest, script, args=(), interp=DEFAULT_INTERP):
     # 拼接脚本及入参并编码为 base64 二进制串，通过管道传递给远端 interp 执行，规避远端默认 shell 语法解析失败
     if interp not in INTERPS:
         raise ValueError(f"unsupported interp '{interp}', expected one of: {', '.join(INTERPS)}")
     payload = f"{INTERPS[interp](args)}\n{script}" if args else script
     payload_b64 = base64.b64encode(payload.encode()).decode()
-    return [host, f"echo {payload_b64} | base64 -d | {interp}"]
+    return [dest, f"echo {payload_b64} | base64 -d | {interp}"]
 
 
 def build_port(port):
@@ -62,14 +62,14 @@ def build_port(port):
     return "-p", str(port)
 
 
-def format_target(host, port):
+def fmt_dest_on_port(dest, port):
     if port is None:
-        return host
-    return f"{host} on port {port}"
+        return dest
+    return f"{dest} on port {port}"
 
 
-def is_unreachable(host, port):
-    return (host, port) in unreachable_hosts
+def is_unreachable(dest, port):
+    return (dest, port) in unreachable_dests
 
 
 # python >= 3.9 使用标准库实现，否则使用等价自定义实现
@@ -88,9 +88,9 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-def ssh_run_script_password(host, script, args=(), interp=DEFAULT_INTERP, port=None):
-    if is_unreachable(host, port):
-        return EXIT_CODE_AUTH_FAIL, f"skip {format_target(host, port)}: unreachable"
+def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+    if is_unreachable(dest, port):
+        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"
 
     cmd = [
         "ssh",
@@ -100,7 +100,7 @@ def ssh_run_script_password(host, script, args=(), interp=DEFAULT_INTERP, port=N
         f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
         "-o",
         "PubkeyAuthentication=no",
-        *build_remote_cmd(host, script, args, interp),
+        *build_remote_cmd(dest, script, args, interp),
     ]
 
     pid, master_fd = pty.fork()
@@ -162,8 +162,8 @@ def ssh_run_script_password(host, script, args=(), interp=DEFAULT_INTERP, port=N
         elif manual_attempts < MAX_MANUAL_ATTEMPTS:
             manual_attempts += 1
             try:
-                login = host if "@" in host else f"{getpass.getuser()}@{host}"
-                password = getpass.getpass(f"{login}'s password:")
+                user_at_host = dest if "@" in dest else f"{getpass.getuser()}@{dest}"
+                password = getpass.getpass(f"{user_at_host}'s password:")
             except EOFError:
                 if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
                     kill_reap(EXIT_CODE_AUTH_FAIL)
@@ -189,11 +189,11 @@ def ssh_run_script_password(host, script, args=(), interp=DEFAULT_INTERP, port=N
     return exit_code, output.decode("utf-8", errors="replace")
 
 
-def ssh_run_script_pub(host, script, args=(), interp=DEFAULT_INTERP, port=None):
-    if is_unreachable(host, port):
-        return EXIT_CODE_AUTH_FAIL, f"skip {format_target(host, port)}: unreachable"
+def ssh_run_script_pub(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+    if is_unreachable(dest, port):
+        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"
 
-    cmd = ["ssh", *build_port(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args, interp)]
+    cmd = ["ssh", *build_port(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(dest, script, args, interp)]
     try:
         res = subprocess.run(
             cmd,
@@ -211,15 +211,15 @@ def ssh_run_script_pub(host, script, args=(), interp=DEFAULT_INTERP, port=None):
         return res.returncode, res.stdout
 
     if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
-        unreachable_hosts.add((host, port))
+        unreachable_dests.add((dest, port))
 
     return res.returncode, res.stdout
 
 
-def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=None):
-    return_code, output = ssh_run_script_pub(host, script, args, interp, port)
-    if return_code != EXIT_CODE_AUTH_FAIL or is_unreachable(host, port):
+def ssh_run_script(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+    return_code, output = ssh_run_script_pub(dest, script, args, interp, port)
+    if return_code != EXIT_CODE_AUTH_FAIL or is_unreachable(dest, port):
         return return_code, output
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
-    return ssh_run_script_password(host, script, args, interp, port)
+    return ssh_run_script_password(dest, script, args, interp, port)
