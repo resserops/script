@@ -11,27 +11,27 @@ from pathlib import Path
 import ssh_run_script
 
 SCRIPT_PATH = Path(sys.argv[0]).resolve()
-BRACKETED_HOST_RE = re.compile(r"^((?P<user>[^@\[]+)@)?\[(?P<host>[^]]+)](:(?P<port>[0-9]+))?$")
+BRACKETED_DEST_RE = re.compile(r"^((?P<user>[^@\[]+)@)?\[(?P<host>[^]]+)](:(?P<port>[0-9]+))?$")
 
 
-def extract_port(raw):
-    res = BRACKETED_HOST_RE.match(raw)
-    if res:  # 匹配带方括号的 host
+def extract_port(raw_dest):
+    res = BRACKETED_DEST_RE.match(raw_dest)
+    if res:  # 匹配带方括号的目标
         user = res.group("user") or ""
         if user:
             user += "@"
         return user + res.group("host"), res.group("port")
 
-    host, sep, port = raw.rpartition(":")
-    if sep and ":" not in host:  # 仅 1 个冒号，拆分端口
-        return host, port
-    return raw, None
+    dest, sep, port = raw_dest.rpartition(":")
+    if sep and ":" not in dest:  # 仅 1 个冒号，拆分端口
+        return dest, port
+    return raw_dest, None
 
 
-def run_script(host, script, args=()):
-    if host is not None:
-        host, port = extract_port(host)
-        return ssh_run_script.ssh_run_script(host, script, args, port=port)
+def run_script(dest, script, args=()):
+    if dest is not None:
+        dest, port = extract_port(dest)
+        return ssh_run_script.ssh_run_script(dest, script, args, port=port)
 
     res = subprocess.run(
         ["sh", "-c", script, "sh", *args],
@@ -45,17 +45,17 @@ def run_script(host, script, args=()):
     return res.returncode, res.stdout
 
 
-def fmt_host(host):
-    return host if host else "localhost"
+def fmt_dest(dest):
+    return dest if dest else "localhost"
 
 
-def fmt_hosts(hosts, limit=3):
-    hosts = [fmt_host(host) for host in hosts]
-    num_omitted = len(hosts) - limit
-    retained = ", ".join(hosts[:limit])
+def fmt_dests(dests, limit=3):
+    dests = [fmt_dest(dest) for dest in dests]
+    num_omitted = len(dests) - limit
+    retained = ", ".join(dests[:limit])
     if num_omitted <= 0:
         return retained
-    return f"{retained} and {num_omitted} more hosts"
+    return f"{retained} and {num_omitted} more destinations"
 
 
 # 指定服务器生成密钥对，返回公钥内容
@@ -94,10 +94,10 @@ def remove_blank_lines(s):
     return "\n".join(line for line in s.splitlines() if line.strip())
 
 
-def ssh_keygen(host=None):
-    return_code, output = run_script(host, SSH_KEYGEN_SH)
+def ssh_keygen(dest=None):
+    return_code, output = run_script(dest, SSH_KEYGEN_SH)
     if return_code != 0:
-        print(f"error: ssh-keygen failed on {fmt_host(host)}, return code: {return_code}", file=sys.stderr)
+        print(f"error: ssh-keygen failed on {fmt_dest(dest)}, return code: {return_code}", file=sys.stderr)
         output = remove_blank_lines(output)
         if output:
             print(f"output:\n{output}", file=sys.stderr)
@@ -105,7 +105,7 @@ def ssh_keygen(host=None):
 
     pub = extract_pub(output)
     if not pub:
-        print(f"error: ssh-keygen failed on {fmt_host(host)}, no valid public key returned", file=sys.stderr)
+        print(f"error: ssh-keygen failed on {fmt_dest(dest)}, no valid public key returned", file=sys.stderr)
         return None
 
     return pub
@@ -124,17 +124,17 @@ chmod 600 ~/.ssh/authorized_keys
 """
 
 
-def auth(pubs, host=None, skip_self=False):
+def auth(pubs, dest=None, skip_self=False):
     failed = False
     valid_pubs = {}
-    for keygen_host, pub in pubs.items():
-        if skip_self and keygen_host == host:
+    for keygen_dest, pub in pubs.items():
+        if skip_self and keygen_dest == dest:
             continue
         if pub:
-            valid_pubs[keygen_host] = pub
+            valid_pubs[keygen_dest] = pub
         else:
             print(
-                f"error: auth failed from {fmt_host(keygen_host)} to {fmt_host(host)}: public key not found",
+                f"error: auth failed from {fmt_dest(keygen_dest)} to {fmt_dest(dest)}: public key not found",
                 file=sys.stderr,
             )
             failed = True
@@ -142,10 +142,10 @@ def auth(pubs, host=None, skip_self=False):
     if not valid_pubs:
         return not failed
 
-    return_code, output = run_script(host, AUTH_SH, list(valid_pubs.values()))
+    return_code, output = run_script(dest, AUTH_SH, list(valid_pubs.values()))
     if return_code != 0:
         print(
-            f"error: auth failed from {fmt_hosts(valid_pubs)} to {fmt_host(host)}, return code: {return_code}",
+            f"error: auth failed from {fmt_dests(valid_pubs)} to {fmt_dest(dest)}, return code: {return_code}",
             file=sys.stderr,
         )
         output = remove_blank_lines(output)
@@ -168,13 +168,14 @@ class LineBreakHelpFormatter(argparse.HelpFormatter):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="batch configure passwordless SSH authentication across hosts",
+        description="batch configure passwordless SSH authentication across destinations",
         formatter_class=LineBreakHelpFormatter,
     )
     parser.add_argument(
-        "hosts",
+        "dests",
         nargs="*",
-        help="target [user@]host[:port] list, enclose IPv6 addresses in square brackets",
+        metavar="DEST",
+        help="destination [user@]host[:port] list, enclose IPv6 addresses in square brackets",
     )
     parser.add_argument(
         "-t",
@@ -183,10 +184,10 @@ def parse_args():
         metavar="TOPOLOGY",
         default="mesh",
         help="direction of configured links (default: mesh)\n"
-        "- forward: from this host to each target\n"
-        "- reverse: from each target to this host\n"
+        "- forward: from this host to each destination\n"
+        "- reverse: from each destination to this host\n"
         "- two-way: forward and reverse combined\n"
-        "- mesh:    every host reaches every other host and this host",
+        "- mesh:    every destination reaches every other destination and this host",
     )
     parser.add_argument(
         "-s",
@@ -194,9 +195,9 @@ def parse_args():
         choices=("none", "local", "remote", "all"),
         metavar="SELF_TYPE",
         default="none",
-        help="which hosts get self-authorization configured (default: none)\n"
+        help="which destinations get self-authorization configured (default: none)\n"
         "- local:   this host only\n"
-        "- remote:  each target host\n"
+        "- remote:  each destination\n"
         "- all:     local and remote\n"
         "- none:    no self-authorization",
     )
@@ -214,9 +215,9 @@ def main():
     local_self = args.self in ("local", "all")
     remote_self = args.self in ("remote", "all")
 
-    hosts = list(dict.fromkeys(args.hosts))  # 保序去重
-    if not hosts and not local_self:
-        print("no hosts to configure, exit")
+    dests = list(dict.fromkeys(args.dests))  # 保序去重
+    if not dests and not local_self:
+        print("no destinations to configure, exit")
         sys.exit(0)
 
     failed = False
@@ -234,36 +235,36 @@ def main():
         if not auth({None: local_pub}):
             failed = True
 
-    # 遍历远程主机列表，配置远程主机
-    for host in hosts:
+    # 遍历远程目标列表，配置远程目标
+    for dest in dests:
         # 正向免密
         if forward:
-            if not auth({None: local_pub}, host):
+            if not auth({None: local_pub}, dest):
                 failed = True
 
         # 生成远端密钥
         remote_pub = None
         if reverse or remote_self:
-            remote_pub = ssh_keygen(host)
+            remote_pub = ssh_keygen(dest)
             if remote_pub is None:
                 failed = True
             if args.topology == "mesh":
-                remote_pubs[host] = remote_pub
+                remote_pubs[dest] = remote_pub
 
         # 反向免密
         if reverse:
-            if not auth({host: remote_pub}):
+            if not auth({dest: remote_pub}):
                 failed = True
 
         # 远程自免密
         if remote_self:
-            if not auth({host: remote_pub}, host):
+            if not auth({dest: remote_pub}, dest):
                 failed = True
 
     # 全连接免密，分发首轮遍历收到的公钥
     if args.topology == "mesh":
-        for host in hosts:
-            if not auth(remote_pubs, host, True):
+        for dest in dests:
+            if not auth(remote_pubs, dest, True):
                 failed = True
 
     if failed:
