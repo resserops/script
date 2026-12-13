@@ -62,6 +62,16 @@ def build_port(port):
     return "-p", str(port)
 
 
+def format_target(host, port):
+    if port is None:
+        return host
+    return f"{host} on port {port}"
+
+
+def is_unreachable(host, port):
+    return (host, port) in unreachable_hosts
+
+
 # python >= 3.9 使用标准库实现，否则使用等价自定义实现
 try:
     from os import waitstatus_to_exitcode
@@ -78,7 +88,10 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=None):
+def ssh_run_script_password(host, script, args=(), interp=DEFAULT_INTERP, port=None):
+    if is_unreachable(host, port):
+        return EXIT_CODE_AUTH_FAIL, f"skip {format_target(host, port)}: unreachable"
+
     cmd = [
         "ssh",
         *build_port(port),
@@ -176,9 +189,9 @@ def ssh_run_script_pty(host, script, args=(), interp=DEFAULT_INTERP, port=None):
     return exit_code, output.decode("utf-8", errors="replace")
 
 
-def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=None):
-    if (host, port) in unreachable_hosts:
-        return EXIT_CODE_AUTH_FAIL, f"skip {host}: unreachable"
+def ssh_run_script_pub(host, script, args=(), interp=DEFAULT_INTERP, port=None):
+    if is_unreachable(host, port):
+        return EXIT_CODE_AUTH_FAIL, f"skip {format_target(host, port)}: unreachable"
 
     cmd = ["ssh", *build_port(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(host, script, args, interp)]
     try:
@@ -199,7 +212,14 @@ def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=None):
 
     if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
         unreachable_hosts.add((host, port))
-        return res.returncode, res.stdout
+
+    return res.returncode, res.stdout
+
+
+def ssh_run_script(host, script, args=(), interp=DEFAULT_INTERP, port=None):
+    return_code, output = ssh_run_script_pub(host, script, args, interp, port)
+    if return_code != EXIT_CODE_AUTH_FAIL or is_unreachable(host, port):
+        return return_code, output
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
-    return ssh_run_script_pty(host, script, args, interp, port)
+    return ssh_run_script_password(host, script, args, interp, port)
