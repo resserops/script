@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # per-process cpu time snapshots, used by the top cpu-hungry process stats at the end
+# batch: batch_ssh.py -s usage.sh
 cpu_per_proc_0=$(mktemp)
 cpu_per_proc_1=$(mktemp)
 trap 'rm -f "$cpu_per_proc_0" "$cpu_per_proc_1"' EXIT
