@@ -31,7 +31,7 @@ def extract_port(raw_dest):
 def run_script(dest, script, args=()):
     if dest is not None:
         dest, port = extract_port(dest)
-        return ssh_run_script.ssh_run_script(dest, script, args, port=port)
+        return ssh_run_script.ssh_run_script(dest, script, args, "sh", port)
 
     res = subprocess.run(
         ["sh", "-c", script, "sh", *args],
@@ -183,7 +183,7 @@ def parse_args():
         choices=("forward", "reverse", "two-way", "mesh"),
         metavar="TOPOLOGY",
         default="mesh",
-        help="direction of configured links (default: mesh)\n"
+        help="direction of configured links (default: %(default)s)\n"
         "- forward: from this host to each destination\n"
         "- reverse: from each destination to this host\n"
         "- two-way: forward and reverse combined\n"
@@ -195,7 +195,7 @@ def parse_args():
         choices=("none", "local", "remote", "all"),
         metavar="SELF_TYPE",
         default="none",
-        help="which destinations get self-authorization configured (default: none)\n"
+        help="which destinations get self-authorization configured (default: %(default)s)\n"
         "- local:   this host only\n"
         "- remote:  each destination\n"
         "- all:     local and remote\n"

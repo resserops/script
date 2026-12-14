@@ -44,7 +44,7 @@ INTERPS = {
     "zsh": _build_args_posix,
     "ksh": _build_args_posix,
 }
-DEFAULT_INTERP = "sh"
+DEFAULT_INTERP = "bash"
 
 
 def build_remote_cmd(dest, script, args=(), interp=DEFAULT_INTERP):
@@ -88,6 +88,7 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
+# TODO(resserops): 手输密码失败提示 permission denied, please try again
 def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
     if is_unreachable(dest, port):
         return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"

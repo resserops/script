@@ -68,7 +68,7 @@ def parse_args():
         "--max-lines",
         type=positive_int_or_inf,
         default=1000,
-        help="max allowed insertions or deletions per commit to filter out migrations (default: 1000, 'inf' for unlimited)",
+        help="max allowed insertions or deletions per commit to filter out migrations (default: %(default)s, 'inf' for unlimited)",
     )
     return parser.parse_args()
 
