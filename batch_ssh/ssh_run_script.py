@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 
-DEFAULT_INTERP = "sh"
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
 EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
 
@@ -45,6 +44,7 @@ INTERPS = {
     "zsh": _build_args_posix,
     "ksh": _build_args_posix,
 }
+DEFAULT_INTERP = "sh"
 
 
 def build_remote_cmd(dest, script, args=(), interp=DEFAULT_INTERP):

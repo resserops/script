@@ -24,8 +24,13 @@ require() {
     fi
 }
 
-# $1: glob pattern; outputs NUL-separated tracked and untracked files matching it
-git_ls() { git ls-files --cached --others --exclude-standard -z "$1"; }
+# $1: glob pattern; outputs NUL-separated existing tracked and untracked files matching it
+git_ls() {
+    git ls-files --cached --others --exclude-standard -z "$1" |
+        while IFS= read -r -d '' file; do
+            [ -f "$file" ] && printf '%s\0' "$file"
+        done
+}
 
 rc=0
 
