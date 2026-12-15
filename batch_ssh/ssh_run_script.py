@@ -11,10 +11,12 @@ import sys
 import time
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
-EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码
+EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码（无法区分 script exit 255）
 
-SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
 SSH_CONNECT_TIMEOUT = 5
+SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
+if SCRIPT_TIMEOUT < SSH_CONNECT_TIMEOUT:  # SSH 连接先于脚本超时失败
+    raise ValueError("SCRIPT_TIMEOUT must be less than SSH_CONNECT_TIMEOUT")
 
 SSH_OPTIONS = ("-o", "StrictHostKeyChecking=no", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
 SSH_UNREACHABLE_MARKERS = (
@@ -88,7 +90,6 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-# TODO(resserops): 手输密码失败提示 permission denied, please try again
 def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
     if is_unreachable(dest, port):
         return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"
@@ -113,8 +114,8 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
     manual_attempts = 0  # 手输密码尝试次数
     candidate = None  # 手输成功密码
     exit_code = None  # 伪终端进程退出码
-    output = b""  # 全量输出
     buf = b""  # 滑动窗口，检测密码输入提示
+    output = b""  # 全量输出
 
     def try_reap():
         done, status = os.waitpid(pid, os.WNOHANG)
@@ -151,8 +152,8 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
             try_reap()
             continue
 
-        output += chunk
         buf = (buf + chunk)[-64:]
+        output += chunk
         if b"assword" not in buf:  # 兼容 P[p]assword
             continue
         if not buf.rstrip().endswith(b":"):
@@ -161,6 +162,8 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
         if candidates:
             password = candidates.pop(0)
         elif manual_attempts < MAX_MANUAL_ATTEMPTS:
+            if manual_attempts > 0:
+                print("permission denied, please try again", file=sys.stderr)
             manual_attempts += 1
             try:
                 user_at_host = dest if "@" in dest else f"{getpass.getuser()}@{dest}"
@@ -179,7 +182,8 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
             break
 
         os.write(master_fd, password.encode() + b"\n")
-        buf = b""  # 已响应输入密码提示，清空 buf 残留
+        buf = b""  # 已提交密码，清空 buf 残留
+        output = b""
 
     if exit_code != EXIT_CODE_AUTH_FAIL and candidate is not None and candidate not in auto_candidates:
         if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
