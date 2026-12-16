@@ -28,6 +28,7 @@ SSH_UNREACHABLE_MARKERS = (
 )
 
 # AUTO + MANUAL ATTEMPTS < default sshd MaxAuthTries = 6
+# TODO(resserops): MAX_AUTO_ATTEMPTS重试直到数据用尽，起新进程手输，确保手输机会
 MAX_AUTO_ATTEMPTS = 2
 MAX_MANUAL_ATTEMPTS = 3
 
@@ -92,7 +93,7 @@ except ImportError:
 
 def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
     if is_unreachable(dest, port):
-        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"
+        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable", False
 
     cmd = [
         "ssh",
@@ -185,18 +186,27 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
         buf = b""  # 已提交密码，清空 buf 残留
         output = b""
 
+    os.close(master_fd)
+
     if exit_code != EXIT_CODE_AUTH_FAIL and candidate is not None and candidate not in auto_candidates:
         if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
             auto_candidates.pop(0)
         auto_candidates.append(candidate)
 
-    os.close(master_fd)
-    return exit_code, output.decode("utf-8", errors="replace")
+    output = output.decode("utf-8", errors="replace")
+    if exit_code != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
+        return exit_code, output, True
+
+    reachable = not any(marker in output for marker in SSH_UNREACHABLE_MARKERS)
+    if not reachable:  # 机器不可达
+        unreachable_dests.add((dest, port))
+
+    return exit_code, output, reachable
 
 
 def ssh_run_script_pub(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
     if is_unreachable(dest, port):
-        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable"
+        return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable", False
 
     cmd = ["ssh", *build_port(port), *SSH_OPTIONS, "-o", "BatchMode=yes", *build_remote_cmd(dest, script, args, interp)]
     try:
@@ -210,21 +220,22 @@ def ssh_run_script_pub(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
             timeout=SCRIPT_TIMEOUT,
         )
     except subprocess.TimeoutExpired as e:
-        return EXIT_CODE_TIMEOUT, (e.stdout or b"").decode("utf-8", errors="replace")
+        return EXIT_CODE_TIMEOUT, (e.stdout or b"").decode("utf-8", errors="replace"), True
 
     if res.returncode != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
-        return res.returncode, res.stdout
+        return res.returncode, res.stdout, True
 
-    if any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS):  # 机器不可达
+    reachable = not any(marker in res.stdout for marker in SSH_UNREACHABLE_MARKERS)
+    if not reachable:  # 机器不可达
         unreachable_dests.add((dest, port))
 
-    return res.returncode, res.stdout
+    return res.returncode, res.stdout, reachable
 
 
 def ssh_run_script(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
-    return_code, output = ssh_run_script_pub(dest, script, args, interp, port)
-    if return_code != EXIT_CODE_AUTH_FAIL or is_unreachable(dest, port):
-        return return_code, output
+    return_code, output, reachable = ssh_run_script_pub(dest, script, args, interp, port)
+    if return_code != EXIT_CODE_AUTH_FAIL or not reachable:
+        return return_code, output, reachable
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
     return ssh_run_script_password(dest, script, args, interp, port)

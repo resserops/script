@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-import ssh_run_script
+from ssh_run_script import (
+    DEFAULT_INTERP,
+    EXIT_CODE_AUTH_FAIL,
+    INTERPS,
+    ssh_run_script_password,
+    ssh_run_script_pub,
+)
 
 # 基础信息
 SCRIPT_PATH = Path(sys.argv[0]).resolve()
@@ -75,9 +81,9 @@ def parse_args():
     # TODO(resserops): 尝试解析脚本 shebang 识别 interp 类型
     parser.add_argument(
         "--interp",
-        choices=ssh_run_script.INTERPS,
+        choices=INTERPS,
         metavar="INTERP",
-        default=ssh_run_script.DEFAULT_INTERP,
+        default=DEFAULT_INTERP,
         help="remote interpreter to execute the command (default: %(default)s)",
     )
     parser.add_argument("--sort", action="store_true", help="sort hosts by config name")
@@ -114,44 +120,40 @@ def main():
         script = " ".join(args.command)
         script_args = ()
 
+    # 拼接每台主机打印前缀，计算前缀长度
+    entries = []
+    for dest in dests:
+        prefix = f"{dest.name} ({dest.host})" if dest.name != dest.host else dest.name
+        entries.append([dest, prefix])
+    max_prefix_len = max(len(entry[1]) for entry in entries)
+
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
-        res = []
-        for dest in dests:
-            future = executor.submit(
-                ssh_run_script.ssh_run_script_pub, dest.user_at_host, script, script_args, args.interp, dest.port
-            )
-            res.append([dest, future])
-
-        # 拼接每台主机打印前缀，对齐格式
-        max_prefix_len = 0
-        for entry in res:
+        for entry in entries:
             dest = entry[0]
-            prefix = f"{dest.name} ({dest.host})" if dest.name != dest.host else dest.name
-            max_prefix_len = max(max_prefix_len, len(prefix))
-            entry.append(prefix)
+            future = executor.submit(ssh_run_script_pub, dest.user_at_host, script, script_args, args.interp, dest.port)
+            entry.append(future)
 
-        for dest, future, prefix in res:
-            returncode, output = future.result()
-            if returncode == ssh_run_script.EXIT_CODE_AUTH_FAIL:
-                if not ssh_run_script.is_unreachable(dest.user_at_host, dest.port):
-                    # 密码提示在主线程串行处理
-                    returncode, output = ssh_run_script.ssh_run_script_password(
-                        dest.user_at_host, script, script_args, args.interp, dest.port
-                    )
+    def wait(dest, future):
+        return_code, output, reachable = future.result()
+        if return_code != EXIT_CODE_AUTH_FAIL or not reachable:
+            return return_code, output
 
-            output = output.strip()
-            suffix = returncode
+        return ssh_run_script_password(dest.user_at_host, script, script_args, args.interp, dest.port)[:2]
 
-            output_lines = output.splitlines(keepends=True)
-            if output_lines:
-                output = output_lines[0] + "".join(
-                    textwrap.indent("".join(output_lines[1:]), " " * (max_prefix_len + 8))
-                )
-            else:
-                output = "no output"
+    for dest, prefix, future in entries:
+        return_code, output = wait(dest, future)
 
-            # 输出格式：[name (host)][return code] command output
-            print(f"[{prefix:<{max_prefix_len}}][{suffix:>3}] {output}")
+        output = output.strip()
+        suffix = return_code
+
+        output_lines = output.splitlines(keepends=True)
+        if output_lines:
+            output = output_lines[0] + "".join(textwrap.indent("".join(output_lines[1:]), " " * (max_prefix_len + 8)))
+        else:
+            output = "no output received"
+
+        # 输出格式：[name (host)][return code] command output
+        print(f"[{prefix:<{max_prefix_len}}][{suffix:>3}] {output}")
 
 
 if __name__ == "__main__":

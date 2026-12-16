@@ -8,7 +8,7 @@ import sys
 import textwrap
 from pathlib import Path
 
-import ssh_run_script
+from ssh_run_script import SCRIPT_TIMEOUT, ssh_run_script
 
 SCRIPT_PATH = Path(sys.argv[0]).resolve()
 BRACKETED_DEST_RE = re.compile(r"^((?P<user>[^@\[]+)@)?\[(?P<host>[^]]+)](:(?P<port>[0-9]+))?$")
@@ -31,7 +31,7 @@ def extract_port(raw_dest):
 def run_script(dest, script, args=()):
     if dest is not None:
         dest, port = extract_port(dest)
-        return ssh_run_script.ssh_run_script(dest, script, args, "sh", port)
+        return ssh_run_script(dest, script, args, "sh", port)[:2]
 
     res = subprocess.run(
         ["sh", "-c", script, "sh", *args],
@@ -40,7 +40,7 @@ def run_script(dest, script, args=()):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=ssh_run_script.SCRIPT_TIMEOUT,
+        timeout=SCRIPT_TIMEOUT,
     )
     return res.returncode, res.stdout
 
