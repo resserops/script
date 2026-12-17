@@ -14,8 +14,8 @@ from ssh_run_script import (
     DEFAULT_INTERP,
     EXIT_CODE_AUTH_FAIL,
     INTERPS,
-    ssh_run_script_password,
-    ssh_run_script_pub,
+    ssh_run_script_batch,
+    ssh_run_script_manual,
 )
 
 # 基础信息
@@ -130,7 +130,15 @@ def main():
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
         for entry in entries:
             dest = entry[0]
-            future = executor.submit(ssh_run_script_pub, dest.user_at_host, script, script_args, args.interp, dest.port)
+            future = executor.submit(
+                ssh_run_script_batch,
+                dest.user_at_host,
+                script,
+                script_args,
+                args.interp,
+                dest.port,
+                password=dest.password,
+            )
             entry.append(future)
 
     def wait(dest, future):
@@ -138,7 +146,7 @@ def main():
         if return_code != EXIT_CODE_AUTH_FAIL or not reachable:
             return return_code, output
 
-        return ssh_run_script_password(dest.user_at_host, script, script_args, args.interp, dest.port)[:2]
+        return ssh_run_script_manual(dest.user_at_host, script, script_args, args.interp, dest.port)[:2]
 
     for dest, prefix, future in entries:
         return_code, output = wait(dest, future)
