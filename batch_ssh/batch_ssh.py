@@ -142,8 +142,8 @@ def main():
             entry.append(future)
 
     def wait(dest, future):
-        return_code, output, reachable = future.result()
-        if return_code != EXIT_CODE_AUTH_FAIL or not reachable:
+        return_code, output, unreachable = future.result()
+        if return_code != EXIT_CODE_AUTH_FAIL or unreachable:
             return return_code, output
 
         return ssh_run_script_manual(dest.user_at_host, script, script_args, args.interp, dest.port)[:2]
