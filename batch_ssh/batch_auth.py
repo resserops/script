@@ -2,36 +2,19 @@
 # -*- coding: utf-8 -*-
 import argparse
 import os
-import re
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
-from ssh_run_script import SCRIPT_TIMEOUT, ssh_run_script
+from ssh_run_script import SCRIPT_TIMEOUT, Dest, Payload, ssh_run_script
 
 SCRIPT_PATH = Path(sys.argv[0]).resolve()
-BRACKETED_DEST_RE = re.compile(r"^((?P<user>[^@\[]+)@)?\[(?P<host>[^]]+)](:(?P<port>[0-9]+))?$")
-
-
-def extract_port(raw_dest):
-    res = BRACKETED_DEST_RE.match(raw_dest)
-    if res:  # 匹配带方括号的目标
-        user = res.group("user") or ""
-        if user:
-            user += "@"
-        return user + res.group("host"), res.group("port")
-
-    dest, sep, port = raw_dest.rpartition(":")
-    if sep and ":" not in dest:  # 仅 1 个冒号，拆分端口
-        return dest, port
-    return raw_dest, None
 
 
 def run_script(dest, script, args=()):
     if dest is not None:
-        dest, port = extract_port(dest)
-        return ssh_run_script(dest, script, args, "sh", port)[:2]
+        return ssh_run_script(Dest.from_str(dest), Payload(script, tuple(args), "sh"))[:2]
 
     res = subprocess.run(
         ["sh", "-c", script, "sh", *args],
@@ -194,7 +177,7 @@ def parse_args():
         "--self",
         choices=("none", "local", "remote", "all"),
         metavar="SELF_TYPE",
-        default="none",
+        default="all",
         help="which destinations get self-authorization configured (default: %(default)s)\n"
         "- local:   this host only\n"
         "- remote:  each destination\n"
