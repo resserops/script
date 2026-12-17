@@ -131,11 +131,11 @@ def _compile_ansi_escape_regex():
     return re.compile(f"{osc}|{csi}")
 
 
-_ANSI_ESCAPE_REGEX = _compile_ansi_escape_regex()
+_ANSI_ESCAPE_RE = _compile_ansi_escape_regex()
 
 
 def strip(s: str) -> str:
-    return _ANSI_ESCAPE_REGEX.sub("", s)
+    return _ANSI_ESCAPE_RE.sub("", s)
 
 
 def print(*args, **kwargs):

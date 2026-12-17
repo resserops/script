@@ -8,14 +8,15 @@ import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from ssh_run_script import (
     DEFAULT_INTERP,
     EXIT_CODE_AUTH_FAIL,
     INTERPS,
+    Dest,
+    Payload,
     ssh_run_script_batch,
-    ssh_run_script_manual,
+    ssh_run_script_serial,
 )
 
 # 基础信息
@@ -24,16 +25,8 @@ DEFAULT_CONFIG_PATH = SCRIPT_PATH.parent / "batch_ssh.ini"
 
 
 @dataclass(frozen=True)
-class Dest:
-    name: str
-    host: str
-    user: Optional[str]
-    port: Optional[str]
-    password: str
-
-    @property
-    def user_at_host(self) -> str:
-        return f"{self.user}@{self.host}" if self.user else self.host
+class NamedDest(Dest):
+    name: str = ""
 
 
 def load_config(path):
@@ -49,7 +42,7 @@ def load_config(path):
         config.read(path, encoding="utf-8")
         dests = []
         for section in config.sections():
-            dest = Dest(
+            dest = NamedDest(
                 name=section,
                 host=config.get(section, "host", fallback=section),
                 user=config.get(section, "user", fallback=None),
@@ -120,48 +113,29 @@ def main():
         script = " ".join(args.command)
         script_args = ()
 
-    # 拼接每台主机打印前缀，计算前缀长度
-    entries = []
-    for dest in dests:
-        prefix = f"{dest.name} ({dest.host})" if dest.name != dest.host else dest.name
-        entries.append([dest, prefix])
-    max_prefix_len = max(len(entry[1]) for entry in entries)
-
+    payload = Payload(script, tuple(script_args), args.interp)
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
-        for entry in entries:
-            dest = entry[0]
-            future = executor.submit(
-                ssh_run_script_batch,
-                dest.user_at_host,
-                script,
-                script_args,
-                args.interp,
-                dest.port,
-                password=dest.password,
-            )
-            entry.append(future)
+        entries = [(dest, executor.submit(ssh_run_script_batch, dest, payload)) for dest in dests]
 
     def wait(dest, future):
         return_code, output, unreachable = future.result()
         if return_code != EXIT_CODE_AUTH_FAIL or unreachable:
             return return_code, output
 
-        return ssh_run_script_manual(dest.user_at_host, script, script_args, args.interp, dest.port)[:2]
+        return ssh_run_script_serial(dest, payload)[:2]
 
-    for dest, prefix, future in entries:
+    max_prefix_len = max(len(dest.name) for dest in dests)
+    for dest, future in entries:
         return_code, output = wait(dest, future)
 
-        output = output.strip()
-        suffix = return_code
-
-        output_lines = output.splitlines(keepends=True)
+        output_lines = output.strip().splitlines(keepends=True)
         if output_lines:
             output = output_lines[0] + "".join(textwrap.indent("".join(output_lines[1:]), " " * (max_prefix_len + 8)))
         else:
             output = "no output received"
 
-        # 输出格式：[name (host)][return code] command output
-        print(f"[{prefix:<{max_prefix_len}}][{suffix:>3}] {output}")
+        # 输出格式：[name][return code] command output
+        print(f"[{dest.name:<{max_prefix_len}}][{return_code:>3}] {output}")
 
 
 if __name__ == "__main__":
