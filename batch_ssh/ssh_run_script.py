@@ -8,6 +8,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 EXIT_CODE_TIMEOUT = 124  # 等价 GNU timeout 退出码
@@ -33,7 +34,18 @@ MAX_AUTO_ATTEMPTS = 2
 MAX_MANUAL_ATTEMPTS = 3
 
 auto_candidates = []  # 自动密码候选池
+auto_candidates_lock = threading.Lock()
 unreachable_dests = set()  # 不可达目标，短路后续 ssh 动作
+
+
+def auto_candidates_add(candidate):
+    if candidate is None:
+        return
+    with auto_candidates_lock:
+        if candidate not in auto_candidates:
+            if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
+                auto_candidates.pop(0)
+            auto_candidates.append(candidate)
 
 
 def _build_args_posix(args):
@@ -91,7 +103,7 @@ except ImportError:
         raise ValueError(f"invalid wait status: {status}")
 
 
-def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+def ssh_run_script_pty(dest, script, args, interp, port, max_prompts, supply_password):
     if is_unreachable(dest, port):
         return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable", False
 
@@ -100,7 +112,7 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
         *build_port(port),
         *SSH_OPTIONS,
         "-o",
-        f"NumberOfPasswordPrompts={len(auto_candidates) + MAX_MANUAL_ATTEMPTS}",
+        f"NumberOfPasswordPrompts={max_prompts}",
         "-o",
         "PubkeyAuthentication=no",
         *build_remote_cmd(dest, script, args, interp),
@@ -111,9 +123,6 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
         os.execvp(cmd[0], cmd)
 
     # 主进程：操作伪终端
-    candidates = list(auto_candidates)  # 自动密码候选池
-    manual_attempts = 0  # 手输密码尝试次数
-    candidate = None  # 手输成功密码
     exit_code = None  # 伪终端进程退出码
     buf = b""  # 滑动窗口，检测密码输入提示
     output = b""  # 全量输出
@@ -160,38 +169,19 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
         if not buf.rstrip().endswith(b":"):
             continue
 
-        if candidates:
-            password = candidates.pop(0)
-        elif manual_attempts < MAX_MANUAL_ATTEMPTS:
-            if manual_attempts > 0:
-                print("permission denied, please try again", file=sys.stderr)
-            manual_attempts += 1
-            try:
-                user_at_host = dest if "@" in dest else f"{getpass.getuser()}@{dest}"
-                password = getpass.getpass(f"{user_at_host}'s password:")
-            except EOFError:
-                if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
-                    kill_reap(EXIT_CODE_AUTH_FAIL)
-                    break
-                password = ""  # Ctrl + D
-
-            deadline = time.time() + SCRIPT_TIMEOUT  # 交互输入重置超时
-            if password:
-                candidate = password
-        else:  # 手输机会耗尽
+        supplied = supply_password()
+        if supplied is None:
             kill_reap(EXIT_CODE_AUTH_FAIL)
             break
+        password, reset_deadline = supplied
+        if reset_deadline:  # 交互输入重置超时
+            deadline = time.time() + SCRIPT_TIMEOUT
 
         os.write(master_fd, password.encode() + b"\n")
         buf = b""  # 已提交密码，清空 buf 残留
         output = b""
 
     os.close(master_fd)
-
-    if exit_code != EXIT_CODE_AUTH_FAIL and candidate is not None and candidate not in auto_candidates:
-        if len(auto_candidates) >= MAX_AUTO_ATTEMPTS:
-            auto_candidates.pop(0)
-        auto_candidates.append(candidate)
 
     output = output.decode("utf-8", errors="replace")
     if exit_code != EXIT_CODE_AUTH_FAIL:  # SSH 认证成功
@@ -204,7 +194,7 @@ def ssh_run_script_password(dest, script, args=(), interp=DEFAULT_INTERP, port=N
     return exit_code, output, reachable
 
 
-def ssh_run_script_pub(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+def ssh_run_script_pub(dest, script, args, interp, port):
     if is_unreachable(dest, port):
         return EXIT_CODE_AUTH_FAIL, f"skip {fmt_dest_on_port(dest, port)}: unreachable", False
 
@@ -232,10 +222,65 @@ def ssh_run_script_pub(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
     return res.returncode, res.stdout, reachable
 
 
-def ssh_run_script(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+def ssh_run_script_passwd(dest, password, script, args=(), interp=DEFAULT_INTERP, port=None):
+    attempts = iter(((password, False),))
+
+    def supply_password():
+        return next(attempts, None)
+
+    return_code, output, reachable = ssh_run_script_pty(dest, script, args, interp, port, 1, supply_password)
+    if return_code != EXIT_CODE_AUTH_FAIL:
+        auto_candidates_add(password)
+
+    return return_code, output, reachable
+
+
+def ssh_run_script_batch(dest, script, args=(), interp=DEFAULT_INTERP, port=None, password=None):
     return_code, output, reachable = ssh_run_script_pub(dest, script, args, interp, port)
+    if return_code != EXIT_CODE_AUTH_FAIL or not reachable or not password:
+        return return_code, output, reachable
+
+    return ssh_run_script_passwd(dest, password, script, args, interp, port)
+
+
+def ssh_run_script_manual(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+    candidates = list(auto_candidates)  # 自动密码候选池
+    manual_attempts = 0  # 手输密码尝试次数
+    manual_candidate = None  # 手输成功密码
+
+    def supply_password():
+        nonlocal manual_attempts, manual_candidate
+        if candidates:
+            return candidates.pop(0), False
+        if manual_attempts >= MAX_MANUAL_ATTEMPTS:
+            return None
+
+        if manual_attempts > 0:
+            print("permission denied, please try again", file=sys.stderr)
+        manual_attempts += 1
+        try:
+            user_at_host = dest if "@" in dest else f"{getpass.getuser()}@{dest}"
+            password = getpass.getpass(f"{user_at_host}'s password:")
+        except EOFError:
+            if not sys.stdin.isatty():  # 非交互环境无输入源，继续等待无意义
+                return None
+            password = ""  # Ctrl + D
+        if password:
+            manual_candidate = password
+        return password, True
+
+    max_prompts = len(candidates) + MAX_MANUAL_ATTEMPTS
+    return_code, output, reachable = ssh_run_script_pty(dest, script, args, interp, port, max_prompts, supply_password)
+    if return_code != EXIT_CODE_AUTH_FAIL:
+        auto_candidates_add(manual_candidate)
+
+    return return_code, output, reachable
+
+
+def ssh_run_script(dest, script, args=(), interp=DEFAULT_INTERP, port=None):
+    return_code, output, reachable = ssh_run_script_batch(dest, script, args, interp, port)
     if return_code != EXIT_CODE_AUTH_FAIL or not reachable:
         return return_code, output, reachable
 
     # 机器可达但 SSH 认证失败，伪终端尝试密码认证
-    return ssh_run_script_password(dest, script, args, interp, port)
+    return ssh_run_script_manual(dest, script, args, interp, port)
