@@ -19,8 +19,10 @@ EXIT_CODE_AUTH_FAIL = 255  # 等价 SSH 认证失败退出码（无法区分 scr
 
 SSH_CONNECT_TIMEOUT = 5
 SCRIPT_TIMEOUT = 30  # 执行脚本无响应超时，手输密码重置
-if SCRIPT_TIMEOUT < SSH_CONNECT_TIMEOUT:  # SSH 连接先于脚本超时失败
-    raise ValueError("SCRIPT_TIMEOUT must be less than SSH_CONNECT_TIMEOUT")
+
+# 静态检查：SSH 连接先于脚本超时失败
+if SCRIPT_TIMEOUT <= 2 * SSH_CONNECT_TIMEOUT:
+    raise ValueError("SCRIPT_TIMEOUT must be greater than 2 * SSH_CONNECT_TIMEOUT")
 
 SSH_OPTIONS = ("-o", "StrictHostKeyChecking=no", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}")
 SSH_UNREACHABLE_MARKERS = (

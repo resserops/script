@@ -73,26 +73,32 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    # 基础信息
-    script_path = Path(__file__).resolve()
-    prefix = "author:"
-
-    print(f"cmd: {script_path.name} {' '.join(sys.argv[1:])}")
-    print(f"exe: {script_path}")
-    print(f"cwd: {os.getcwd()}\n")
-
-    # 参数解析
-    args = parse_args()
-
-    # 切换工作路径
-    repo_path = Path(args.repo).resolve()
-    if not repo_path.exists():
-        print(f"error: the repository path '{repo_path}' does not exist")
+def repo_root(path):
+    try:
+        res = subprocess.run(
+            ("git", "-C", os.fspath(path), "rev-parse", "--show-toplevel"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        print("error: git command not found", file=sys.stderr)
         sys.exit(1)
-    os.chdir(repo_path)
+
+    if res.returncode != 0:
+        print(f"error: failed to locate git repository for '{path}' (code: {res.returncode})", file=sys.stderr)
+        if res.stderr:
+            print(f"stderr:\n{res.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+        sys.exit(1)
+
+    return Path(os.fsdecode(res.stdout.strip()))
+
+
+def main():
+    args = parse_args()
+    os.chdir(repo_root(Path(args.repo).resolve()))
 
     # 执行numstat命令打印commits明细
+    prefix = "author:"
     cmd = ["git", "--no-pager", "log", "--numstat", rf"--pretty=tformat:{prefix}%aN", "--no-merges"]
     if args.since:
         cmd.append(f"--since={args.since}")
@@ -107,18 +113,13 @@ def main():
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, encoding="utf-8"
         )
     except subprocess.CalledProcessError as e:
-        stderr = e.stderr.lower().strip()
-        if "not a git repository" in stderr:
-            print(f"error: '{repo_path}' is not a valid git repository", file=sys.stderr)
-        elif args.revision and "unknown revision" in stderr:
+        stderr = e.stderr.strip()
+        if args.revision and "unknown revision" in stderr.lower():
             print(f"error: revision '{args.revision}' does not exist", file=sys.stderr)
         else:
-            print(f"error: failed to run command '{' '.join(cmd)}'", file=sys.stderr)
+            print(f"error: failed to run command '{' '.join(cmd)}' (code: {e.returncode})", file=sys.stderr)
             if stderr:
-                print(textwrap.indent(e.stderr.strip(), "  "), file=sys.stderr)
-        sys.exit(1)
-    except FileNotFoundError:
-        print("error: git command not found. please install git.", file=sys.stderr)
+                print(textwrap.indent(stderr, "  "), file=sys.stderr)
         sys.exit(1)
 
     # 统计命令输出
@@ -233,9 +234,6 @@ def main():
         print(" " * (w_cell.insertions - 10), "insertions", sep="", end="  ")
         print(" " * (w_cell.deletions - 9), "deletions", sep="", end="  ")
         print(" " * (w_cell.net_changes - 7), "changes", sep="")
-
-        # 打印表头分割线
-        # print("-" * (w_cell.author + w_cell.commits + w_cell.insertions + w_cell.deletions + w_cell.net_changes + 8))
 
         sum = Contrib()
         for author, contrib in stats:
