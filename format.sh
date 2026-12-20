@@ -24,12 +24,9 @@ require() {
     fi
 }
 
-# $1: glob pattern; outputs NUL-separated existing tracked and untracked files matching it
-git_ls() {
-    git ls-files --cached --others --exclude-standard -z "$1" |
-        while IFS= read -r -d '' file; do
-            [ -f "$file" ] && printf '%s\0' "$file"
-        done
+# $1: glob pattern; outputs NUL-separated existing text files matching it
+git_ls_texts() {
+    git grep -I --files-with-matches --null --untracked '' -- "$1" 2>/dev/null
 }
 
 rc=0
@@ -37,8 +34,8 @@ rc=0
 # format python & check lint
 if exist ruff; then
     require ruff 0.17.2 || rc=1
-    git_ls '*.py' | xargs -0 -r ruff format -q || rc=1
-    git_ls '*.py' | xargs -0 -r ruff check --fix -q || rc=1
+    git_ls_texts '*.py' | xargs -0 -r ruff format -q || rc=1
+    git_ls_texts '*.py' | xargs -0 -r ruff check --fix -q || rc=1
 else
     rc=1
 fi
@@ -46,14 +43,14 @@ fi
 # format shell & check lint
 if exist shfmt; then
     require shfmt v3.14.1 || rc=1
-    git_ls '*.sh' | xargs -0 -r shfmt -w || rc=1
+    git_ls_texts '*.sh' | xargs -0 -r shfmt -w || rc=1
 else
     rc=1
 fi
 
 if exist shellcheck; then
     require shellcheck 0.10.0 || rc=1
-    git_ls '*.sh' | xargs -0 -r shellcheck || rc=1
+    git_ls_texts '*.sh' | xargs -0 -r shellcheck || rc=1
 else
     rc=1
 fi
