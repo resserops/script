@@ -96,6 +96,7 @@ def ssh_keygen(dest=None):
 
 # 公钥配置到指定服务器
 AUTH_SH = r"""
+chmod go-w ~
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 
 for pub in "$@"; do
